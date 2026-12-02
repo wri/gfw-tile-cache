@@ -2,14 +2,13 @@ import io
 from datetime import date
 
 import pyarrow as pa
-import pyarrow.parquet as pq
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
 
 from app.routes.nasa_viirs_fire_alerts import datashader_tiles as route
-from app.utils.viirs_points import PointsStore
+from app.utils.viirs_points import IcebergAlerts, PointsStore
 
 PREFIX = "/nasa_viirs_fire_alerts/datashader"
 TILES = f"{PREFIX}/dynamic"
@@ -23,22 +22,38 @@ ALERTS = [
 ]
 
 
+class FixedAlerts(IcebergAlerts):
+    """Fixed alerts instead of an Iceberg table's, or none when the table
+    can't be read."""
+
+    def __init__(self, alerts):
+        self.alerts = alerts
+
+    def __str__(self):
+        return "fixed alerts"
+
+    def version(self, loaded):
+        return "1"
+
+    def read(self, version):
+        if self.alerts is None:
+            raise ConnectionError("alerts table unavailable")
+        return pa.table(
+            {
+                "latitude": [a[0] for a in self.alerts],
+                "longitude": [a[1] for a in self.alerts],
+                "acq_date": pa.array([date.fromisoformat(a[2]) for a in self.alerts]),
+                "acq_time": [a[3] for a in self.alerts],
+                "confidence": [a[4] for a in self.alerts],
+            }
+        )
+
+
 @pytest.fixture
 def client(tmp_path, monkeypatch) -> TestClient:
-    path = str(tmp_path / "points.parquet")
-    pq.write_table(
-        pa.table(
-            {
-                "latitude": [a[0] for a in ALERTS],
-                "longitude": [a[1] for a in ALERTS],
-                "acq_date": pa.array([date.fromisoformat(a[2]) for a in ALERTS]),
-                "acq_time": [a[3] for a in ALERTS],
-                "confidence": [a[4] for a in ALERTS],
-            }
-        ),
-        path,
+    monkeypatch.setattr(
+        route, "_store", PointsStore(FixedAlerts(ALERTS), str(tmp_path / "cache"))
     )
-    monkeypatch.setattr(route, "_store", PointsStore(path, str(tmp_path / "cache")))
     app = FastAPI()
     app.include_router(route.router)
     return TestClient(app)
@@ -128,7 +143,7 @@ def test_unavailable_points_return_503(tmp_path, monkeypatch):
     monkeypatch.setattr(
         route,
         "_store",
-        PointsStore(str(tmp_path / "missing.parquet"), str(tmp_path / "cache")),
+        PointsStore(FixedAlerts(None), str(tmp_path / "cache")),
     )
     app = FastAPI()
     app.include_router(route.router)

@@ -46,7 +46,8 @@ module "orchestration" {
   task_role_policies           = [
     module.lambda_raster_tiler.lambda_invoke_policy_arn,
     module.storage.s3_write_tiles_arn,
-    "arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess"
+    "arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess",
+    aws_iam_policy.read_viirs_alerts_table.arn
   ]
   task_execution_role_policies = [
     local.core.postgresql_reader_secret_policy_arn,
@@ -115,6 +116,11 @@ resource "aws_iam_policy" "read_planet_integrated_alerts_url_secret" {
 resource "aws_iam_policy" "read_planet_api_key_secret" {
   name = substr("${local.project}-read_planet_api_key${local.name_suffix}", 0, 64)
   policy = data.aws_iam_policy_document.read_planet_api_key.json
+}
+
+resource "aws_iam_policy" "read_viirs_alerts_table" {
+  name   = substr("${local.project}-read_viirs_alerts_table${local.name_suffix}", 0, 64)
+  policy = data.aws_iam_policy_document.read_viirs_alerts_table.json
 }
 
 module "ssm" {

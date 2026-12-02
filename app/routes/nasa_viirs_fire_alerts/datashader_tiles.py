@@ -1,5 +1,6 @@
-"""NASA VIIRS fire alerts as raster tiles rendered with datashader from a
-Parquet file of alert points (see app/utils/viirs_points.py).
+"""NASA VIIRS fire alerts as raster tiles rendered with datashader from the
+last year of alerts in the zeno VIIRS Iceberg table, held in memory (see
+app/utils/viirs_points.py).
 
 The tiles are under .../dynamic/ so that CloudFront's "*/dynamic/*" behavior
 sends them to this app with their query strings; its "*.png" behavior would
@@ -21,7 +22,14 @@ from pydantic import BaseModel
 
 from ...models.pydantic.nasa_viirs_fire_alerts import MaxDate, MaxDateResponse
 from ...settings.globals import GLOBALS
-from ...utils.viirs_points import Points, PointsStore, nearby_alerts, render_tile
+from ...utils.viirs_points import (
+    IcebergAlerts,
+    Points,
+    PointsStore,
+    nearby_alerts,
+    render_tile,
+    s3_tables_catalog,
+)
 from .. import DATE_REGEX, validate_dates
 
 router = APIRouter(include_in_schema=False)
@@ -39,15 +47,23 @@ def store() -> PointsStore:
     global _store
     with _store_lock:
         if _store is None:
+            if not GLOBALS.viirs_alerts_warehouse:
+                raise ValueError("VIIRS_ALERTS_WAREHOUSE is not set")
             _store = PointsStore(
-                GLOBALS.viirs_points_uri, GLOBALS.viirs_points_cache_dir
+                IcebergAlerts(
+                    s3_tables_catalog(GLOBALS.viirs_alerts_warehouse),
+                    GLOBALS.viirs_alerts_table,
+                    GLOBALS.viirs_alerts_days,
+                ),
+                GLOBALS.viirs_points_cache_dir,
+                GLOBALS.viirs_points_refresh_seconds,
             )
         return _store
 
 
 def warm_up() -> None:
     """Load the points in the background, so the first tile request doesn't
-    wait for the download."""
+    wait for them."""
 
     def load():
         try:

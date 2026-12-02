@@ -1,14 +1,19 @@
 """VIIRS fire alert points held in memory, rendered into map tiles with
 datashader and searched for click details.
 
-The alerts come from one fixed Parquet file (latitude, longitude, acq_date,
-acq_time, confidence), loaded once when a server process starts.
+The alerts come from the VIIRS fire alerts Iceberg table that the zeno
+pipelines append to each night (latitude, longitude, acq_date, acq_time and
+confidence of the last year of alerts). Each server process loads them when
+first asked, then checks the table's current snapshot at most once per
+`refresh_seconds` and, if alerts were added, reloads them in a background
+thread while it keeps serving the previous ones. Snapshots that only compact
+the table's files don't cause a reload.
 
-Loading converts the Parquet into flat arrays sorted by alert date, saved as
-.npy files in a local cache directory and memory-mapped. One process per
-machine does the conversion (under a file lock), and every process maps the
-same files, so the operating system keeps one shared copy in memory however
-many workers there are.
+Loading converts the alerts into flat arrays sorted by alert date, saved as
+.npy files in a local cache directory (one per table snapshot) and
+memory-mapped. One process per machine does the conversion (under a file
+lock), and every process maps the same files, so the operating system keeps one
+shared copy in memory however many workers there are.
 
 Tiles mimic GFW's dynamic VIIRS vector layer: alerts are counted on the same
 grid it aggregates them on (1024 cells across a 512-pixel vector tile, so half
@@ -26,6 +31,7 @@ standard screen and a 512-pixel (@2x) tile as on a high-density screen.
 """
 
 import fcntl
+import hashlib
 import io
 import logging
 import math
@@ -35,19 +41,19 @@ import tempfile
 import threading
 import time
 from bisect import bisect_right
-from datetime import date
-from typing import List, Optional, Tuple
+from datetime import date, datetime, timedelta, timezone
+from typing import Callable, List, Optional, Tuple
 
-import boto3
 import datashader as ds
 import mercantile
 import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.compute as pc
-import pyarrow.parquet as pq
-from boto3.s3.transfer import TransferConfig
 from PIL import Image
+from pyiceberg.catalog import load_catalog
+from pyiceberg.expressions import GreaterThanOrEqual
+from pyiceberg.table.snapshots import Operation
 from scipy.signal import fftconvolve
 
 logger = logging.getLogger(__name__)
@@ -57,6 +63,7 @@ CONFIDENCE_CODES = {"l": 0, "n": 1, "h": 2}
 CONFIDENCE_NAMES = {code: name for name, code in CONFIDENCE_CODES.items()}
 HIGH = CONFIDENCE_CODES["h"]
 ARRAYS = ("x", "y", "lat_e5", "lon_e5", "day", "time", "confidence", "high_rows")
+POINT_COLUMNS = ("latitude", "longitude", "acq_date", "acq_time", "confidence")
 
 # GFW's VIIRS layer style (layerConfig of the Resource Watch layer
 # "Fire-Alerts-VIIRS-PREPROD"): circle-color interpolated linearly on the
@@ -180,17 +187,13 @@ class Points:
         return slice(lo, hi)
 
 
-def convert(parquet_path: str, out_dir: str) -> None:
-    """Write the alert arrays of a points Parquet file, sorted by date and
-    time, as .npy files in `out_dir`."""
-    table = pq.read_table(
-        parquet_path,
-        columns=["latitude", "longitude", "acq_date", "acq_time", "confidence"],
-    )
-    day = (table.column("acq_date").to_numpy().astype("datetime64[D]") - EPOCH).astype(
+def convert(alerts: pa.Table, out_dir: str) -> None:
+    """Write the alert arrays of a table of alerts (POINT_COLUMNS), sorted by
+    date and time, as .npy files in `out_dir`."""
+    day = (alerts.column("acq_date").to_numpy().astype("datetime64[D]") - EPOCH).astype(
         np.int32
     )
-    time_hhmm = pc.cast(table.column("acq_time"), "int16").to_numpy()
+    time_hhmm = pc.cast(alerts.column("acq_time"), "int16").to_numpy()
     order = np.lexsort((time_hhmm, day))
 
     def save(name: str, values: np.ndarray) -> None:
@@ -199,16 +202,16 @@ def convert(parquet_path: str, out_dir: str) -> None:
     save("day", day[order])
     save("time", time_hhmm[order])
     names = list(CONFIDENCE_CODES)  # in code order: l, n, h
-    codes = pc.index_in(table.column("confidence"), value_set=pa.array(names))
+    codes = pc.index_in(alerts.column("confidence"), value_set=pa.array(names))
     if codes.null_count:
-        raise ValueError(f"Confidence values other than {names} in {parquet_path}")
+        raise ValueError(f"Confidence values other than {names} in the alerts")
     confidence = codes.to_numpy().astype(np.uint8)[order]
     save("confidence", confidence)
     save("high_rows", np.flatnonzero(confidence == HIGH).astype(np.int32))
     del confidence
-    lat = table.column("latitude").to_numpy()[order]
-    lon = table.column("longitude").to_numpy()[order]
-    del table, order
+    lat = alerts.column("latitude").to_numpy()[order]
+    lon = alerts.column("longitude").to_numpy()[order]
+    del alerts, order
     save("lat_e5", np.rint(lat * 1e5).astype(np.int32))
     save("lon_e5", np.rint(lon * 1e5).astype(np.int32))
     x, y = lnglat_to_meters(lon, lat)
@@ -217,15 +220,92 @@ def convert(parquet_path: str, out_dir: str) -> None:
     save("y", y.astype(np.float32))
 
 
-def download(uri: str, local_path: str) -> None:
-    """Copy an s3:// object (in parallel parts) or a local file."""
-    if uri.startswith("s3://"):
-        bucket, _, key = uri[len("s3://") :].partition("/")
-        boto3.client("s3").download_file(
-            bucket, key, local_path, Config=TransferConfig(max_concurrency=16)
+def last_days(alerts: pa.Table, days: int) -> pa.Table:
+    """The alerts of the `days` days ending at the newest alert's date."""
+    if alerts.num_rows == 0:
+        return alerts
+    newest = pc.max(alerts.column("acq_date")).as_py()
+    first = pa.scalar(newest - timedelta(days=days - 1), alerts.column("acq_date").type)
+    return alerts.filter(pc.greater_equal(alerts.column("acq_date"), first))
+
+
+def s3_tables_catalog(warehouse_arn: str) -> dict:
+    """pyiceberg REST catalog properties for an S3 Tables table bucket."""
+    region = warehouse_arn.split(":")[3]
+    return {
+        "type": "rest",
+        "uri": "https://s3tables.%s.amazonaws.com/iceberg" % region,
+        "warehouse": warehouse_arn,
+        "rest.sigv4-enabled": "true",
+        "rest.signing-name": "s3tables",
+        "rest.signing-region": region,
+    }
+
+
+def changed_since(table, loaded: Optional[str]) -> str:
+    """The version (snapshot ID) whose alerts a server should hold: the
+    loaded one if every snapshot since it only rewrote files (compaction),
+    else the current one. Also the current one if the loaded snapshot is no
+    longer in the table's history."""
+    current = table.current_snapshot()
+    if current is None:
+        raise ValueError("The alerts table has no snapshots")
+    snapshot = current
+    while loaded is not None:
+        if str(snapshot.snapshot_id) == loaded:
+            return loaded
+        operation = snapshot.summary.operation if snapshot.summary else None
+        if operation != Operation.REPLACE or snapshot.parent_snapshot_id is None:
+            break
+        snapshot = table.snapshot_by_id(snapshot.parent_snapshot_id)
+        if snapshot is None:
+            break
+    return str(current.snapshot_id)
+
+
+class IcebergAlerts:
+    """The last `days` days of alerts in an Iceberg table, by snapshot."""
+
+    def __init__(
+        self,
+        catalog_properties: dict,
+        table_name: str,
+        days: int = 365,
+        catalog_loader: Callable = load_catalog,
+    ):
+        self.catalog_properties = catalog_properties
+        self.table_name = table_name
+        self.days = days
+        self.catalog_loader = catalog_loader
+        self._catalog = None
+
+    def __str__(self) -> str:
+        return f"Iceberg table {self.table_name}"
+
+    def _table(self):
+        if self._catalog is None:
+            self._catalog = self.catalog_loader("viirs", **self.catalog_properties)
+        return self._catalog.load_table(self.table_name)
+
+    def version(self, loaded: Optional[str]) -> str:
+        """The current version (a snapshot ID), given the version already
+        loaded, if any: the same version means the same alerts."""
+        return changed_since(self._table(), loaded)
+
+    def read(self, version: str) -> pa.Table:
+        """The alerts (POINT_COLUMNS) of a version."""
+        # a day's margin for time zones; last_days trims to the exact window
+        start = datetime.now(timezone.utc).date() - timedelta(days=self.days + 1)
+        alerts = (
+            self._table()
+            .scan(
+                row_filter=GreaterThanOrEqual("acq_date", start.isoformat()),
+                selected_fields=POINT_COLUMNS,
+                snapshot_id=int(version),
+            )
+            .to_arrow()
         )
-    else:
-        shutil.copyfile(uri, local_path)
+        return last_days(alerts, self.days)
 
 
 def lnglat_to_meters(lon: np.ndarray, lat: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -237,28 +317,72 @@ def lnglat_to_meters(lon: np.ndarray, lat: np.ndarray) -> Tuple[np.ndarray, np.n
 
 
 class PointsStore:
-    """The alert points of one server process, loaded on first use."""
+    """The current alert points of one server process."""
 
-    def __init__(self, uri: str, cache_dir: str):
-        self.uri = uri
+    def __init__(
+        self,
+        source: IcebergAlerts,
+        cache_dir: str,
+        refresh_seconds: float = 3600,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        self.source = source
         self.cache_dir = cache_dir
+        self.refresh_seconds = refresh_seconds
+        self.clock = clock
+        self.version: Optional[str] = None
         self._points: Optional[Points] = None
+        self._checked_at: Optional[float] = None
         self._lock = threading.Lock()
+        self._refreshing = False
 
     def get(self) -> Points:
+        """The current points. The first call loads them; later calls return
+        at once, starting a background check for new alerts when one is
+        due."""
         with self._lock:
-            if self._points is None:
-                self._points = self._load()
-            return self._points
+            points = self._points
+            due = (
+                self._checked_at is not None
+                and self.clock() - self._checked_at >= self.refresh_seconds
+            )
+            if points is not None and due and not self._refreshing:
+                self._refreshing = True
+                self._checked_at = self.clock()
+                threading.Thread(target=self._refresh, daemon=True).start()
+        if points is None:
+            with self._lock:
+                if self._points is None:
+                    self._checked_at = self.clock()
+                    version = self.source.version(None)
+                    self._points = self._load(version)
+                    self.version = version
+                points = self._points
+        return points
 
-    def _load(self) -> Points:
-        directory = os.path.join(self.cache_dir, "points")
+    def _refresh(self) -> None:
+        try:
+            version = self.source.version(self.version)
+            if version != self.version:
+                points = self._load(version)
+                with self._lock:
+                    self._points, self.version = points, version
+                logger.info(f"Now serving VIIRS alerts of {self.source} @ {version}")
+        except Exception:
+            logger.exception("Failed to refresh VIIRS alerts; keeping current ones")
+        finally:
+            self._refreshing = False
+
+    def _load(self, version: str) -> Points:
+        # one directory per version, named by a hash of it (it may be a URI)
+        name = "v-" + hashlib.sha1(version.encode()).hexdigest()[:16]
+        directory = os.path.join(self.cache_dir, name)
         os.makedirs(self.cache_dir, exist_ok=True)
         with open(os.path.join(self.cache_dir, ".lock"), "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
                 if not os.path.isdir(directory):
-                    self._build(directory)
+                    self._build(version, directory)
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
         return Points(
@@ -268,21 +392,31 @@ class PointsStore:
             }
         )
 
-    def _build(self, directory: str) -> None:
-        """Download and convert the file, then move the arrays into place."""
+    def _build(self, version: str, directory: str) -> None:
+        """Read and convert the alerts, move the arrays into place, then delete
+        older conversions (other processes keep their open maps)."""
         start = time.monotonic()
         work = tempfile.mkdtemp(dir=self.cache_dir, prefix=".build-")
         try:
-            local = os.path.join(work, "points.parquet")
-            download(self.uri, local)
-            convert(local, work)
-            os.remove(local)
+            alerts = self.source.read(version)
+            if alerts.num_rows == 0:
+                raise ValueError(f"No alerts in {self.source} @ {version}")
+            rows = alerts.num_rows
+            convert(alerts, work)
+            del alerts
             os.rename(work, directory)
         except BaseException:
             shutil.rmtree(work, ignore_errors=True)
             raise
+        for entry in os.listdir(self.cache_dir):
+            old = os.path.join(self.cache_dir, entry)
+            if old != directory and os.path.isdir(old) and not entry.startswith("."):
+                shutil.rmtree(old, ignore_errors=True)
         seconds = round(time.monotonic() - start)
-        logger.info(f"Converted {self.uri} in {seconds}s")
+        logger.info(
+            "Loaded %s VIIRS alerts of %s @ %s in %ss"
+            % (format(rows, ","), self.source, version, seconds)
+        )
 
 
 def render_tile(

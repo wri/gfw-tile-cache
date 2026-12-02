@@ -32,6 +32,7 @@ dependencies = [
     "pydantic",
     "pydantic-settings",
     "pyarrow",
+    "pyiceberg>=0.12",
     "pyproj",
     "rasterio==1.4.3",
     "scipy",
