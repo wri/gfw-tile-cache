@@ -1,4 +1,7 @@
 import io
+import logging
+import threading
+import time
 from datetime import date
 
 import pyarrow as pa
@@ -51,9 +54,9 @@ class FixedAlerts(IcebergAlerts):
 
 @pytest.fixture
 def client(tmp_path, monkeypatch) -> TestClient:
-    monkeypatch.setattr(
-        route, "_store", PointsStore(FixedAlerts(ALERTS), str(tmp_path / "cache"))
-    )
+    store = PointsStore(FixedAlerts(ALERTS), str(tmp_path / "cache"))
+    store.current(wait=True)  # loaded, as after the startup warm-up
+    monkeypatch.setattr(route, "_store", store)
     app = FastAPI()
     app.include_router(route.router)
     return TestClient(app)
@@ -151,6 +154,55 @@ def test_unavailable_points_return_503(tmp_path, monkeypatch):
     response = TestClient(app).get(f"{TILES}/{TILE}.png")
 
     assert response.status_code == 503
+
+
+class SlowAlerts(FixedAlerts):
+    """Alerts whose read waits for `gate`."""
+
+    def __init__(self, alerts):
+        super().__init__(alerts)
+        self.gate = threading.Event()
+
+    def read(self, version):
+        assert self.gate.wait(30)
+        return super().read(version)
+
+
+def test_requests_during_the_first_load_get_503_at_once(tmp_path, monkeypatch):
+    source = SlowAlerts(ALERTS)
+    store = PointsStore(source, str(tmp_path / "cache"))
+    monkeypatch.setattr(route, "_store", store)
+    app = FastAPI()
+    app.include_router(route.router)
+    client = TestClient(app)
+
+    start = time.monotonic()
+    loading = client.get(f"{PREFIX}/max_alert__date")
+    waited = time.monotonic() - start
+    source.gate.set()
+    store.current(wait=True)
+
+    assert loading.status_code == 503 and waited < 5
+    assert client.get(f"{PREFIX}/max_alert__date").status_code == 200
+
+
+def test_503s_are_logged_once_a_minute_with_a_count(caplog):
+    now = [0.0]
+    log = route.UnavailableLog(60, clock=lambda: now[0])
+
+    with caplog.at_level(logging.WARNING, logger="fastapi"):
+        log.note("still loading")  # the first is logged at once
+        log.note("still loading")
+        now[0] = 30
+        log.note("still loading")
+        now[0] = 61
+        log.note("still loading")
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert messages == [
+        "Answered 1 VIIRS datashader request(s) with 503: still loading",
+        "Answered 3 VIIRS datashader request(s) with 503: still loading",
+    ]
 
 
 def test_routes_are_left_out_of_the_api_docs(client):

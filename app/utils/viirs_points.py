@@ -33,7 +33,6 @@ standard screen and a 512-pixel (@2x) tile as on a high-density screen.
 import fcntl
 import hashlib
 import io
-import logging
 import math
 import os
 import shutil
@@ -50,13 +49,12 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.compute as pc
+from fastapi.logger import logger
 from PIL import Image
 from pyiceberg.catalog import load_catalog
 from pyiceberg.expressions import GreaterThanOrEqual
 from pyiceberg.table.snapshots import Operation
 from scipy.signal import fftconvolve
-
-logger = logging.getLogger(__name__)
 
 EPOCH = np.datetime64("1970-01-01", "D")
 CONFIDENCE_CODES = {"l": 0, "n": 1, "h": 2}
@@ -316,8 +314,20 @@ def lnglat_to_meters(lon: np.ndarray, lat: np.ndarray) -> Tuple[np.ndarray, np.n
     return x, y
 
 
+class NotReady(Exception):
+    """The alerts haven't been loaded yet."""
+
+
 class PointsStore:
-    """The current alert points of one server process."""
+    """The current alert points of one server process.
+
+    The first load runs in one background thread, retried with a growing delay while
+    it fails; `current()` by default doesn't wait for it, so other requests made
+    meanwhile can be answered at once. Once loaded, the source is checked for new
+    alerts at most every `refresh_seconds`.
+    """
+
+    MAX_RETRY_SECONDS = 600
 
     def __init__(
         self,
@@ -325,76 +335,142 @@ class PointsStore:
         cache_dir: str,
         refresh_seconds: float = 3600,
         clock: Callable[[], float] = time.monotonic,
+        retry_seconds: float = 30,
     ):
         self.source = source
         self.cache_dir = cache_dir
         self.refresh_seconds = refresh_seconds
         self.clock = clock
-        self.version: Optional[str] = None
+        self.retry_seconds = retry_seconds
+        # Every field below is only written, and inside this class only read,
+        # with _lock held; current(wait=True) also waits on it. Other
+        # code may read `version` or `built_here` without it.
+        self._lock = threading.Condition()
+        self.version: Optional[str] = None  # of the current points
+        # whether this process converted the current points (one per machine)
+        self.built_here = False
         self._points: Optional[Points] = None
-        self._checked_at: Optional[float] = None
-        self._lock = threading.Lock()
-        self._refreshing = False
+        self._checked_at: Optional[float] = None  # last check for new alerts
+        self._loader: Optional[threading.Thread] = None  # the first load's
+        self._failures = 0  # failed first-load attempts
+        self._error: Optional[BaseException] = None  # the last one's
+        self._refreshing = False  # a check for new alerts is running
 
-    def get(self) -> Points:
-        """The current points. The first call loads them; later calls return
-        at once, starting a background check for new alerts when one is
-        due."""
+    def current(self, wait: bool = False) -> Points:
+        """The current points. It always starts the first load if needed. By default
+        (no wait arg), it raises NotReady until the first load is done. If wait is
+        True, waits for the next attempt to end and raises its error if it failed
+        (loading is then retried in the background).
+        """
         with self._lock:
-            points = self._points
-            due = (
-                self._checked_at is not None
-                and self.clock() - self._checked_at >= self.refresh_seconds
-            )
-            if points is not None and due and not self._refreshing:
-                self._refreshing = True
-                self._checked_at = self.clock()
-                threading.Thread(target=self._refresh, daemon=True).start()
-        if points is None:
-            with self._lock:
+            if self._points is None:
+                self._start_loader()
+                if not wait:
+                    raise NotReady(
+                        f"loading failed {self._failures} time(s), last with: "
+                        f"{self._error!r}"
+                        if self._error
+                        else "still loading"
+                    )
+                failures = self._failures
+                self._lock.wait_for(
+                    lambda: self._points is not None or self._failures > failures
+                )
                 if self._points is None:
-                    self._checked_at = self.clock()
-                    version = self.source.version(None)
-                    self._points = self._load(version)
-                    self.version = version
-                points = self._points
-        return points
+                    assert self._error is not None
+                    raise self._error
+            self._check_for_new_alerts()
+            return self._points
+
+    def _start_loader(self) -> None:
+        # with self._lock held
+        if self._loader is None:
+            self._loader = threading.Thread(target=self._first_load, daemon=True)
+            self._loader.start()
+
+    def _first_load(self) -> None:
+        delay = self.retry_seconds
+        while True:
+            try:
+                version = self.source.version(None)
+                points, built = self._load(version)
+            except Exception as error:
+                logger.exception(
+                    "Could not load VIIRS alerts of %s; retrying in %ss"
+                    % (self.source, round(delay))
+                )
+                with self._lock:
+                    self._failures += 1
+                    self._error = error
+                    self._lock.notify_all()
+                time.sleep(delay)
+                delay = min(delay * 2, max(self.MAX_RETRY_SECONDS, self.retry_seconds))
+                continue
+            with self._lock:
+                self._points, self.version, self.built_here = points, version, built
+                self._checked_at = self.clock()
+                self._lock.notify_all()
+            return
+
+    def _check_for_new_alerts(self) -> None:
+        # with self._lock held and points loaded
+        assert self._checked_at is not None
+        if (
+            not self._refreshing
+            and self.clock() - self._checked_at >= self.refresh_seconds
+        ):
+            self._refreshing = True
+            self._checked_at = self.clock()
+            threading.Thread(target=self._refresh, daemon=True).start()
 
     def _refresh(self) -> None:
+        with self._lock:
+            loaded = self.version
         try:
-            version = self.source.version(self.version)
-            if version != self.version:
-                points = self._load(version)
+            version = self.source.version(loaded)
+            if version != loaded:
+                points, built = self._load(version)
                 with self._lock:
-                    self._points, self.version = points, version
+                    self._points, self.version, self.built_here = points, version, built
                 logger.info(f"Now serving VIIRS alerts of {self.source} @ {version}")
         except Exception:
             logger.exception("Failed to refresh VIIRS alerts; keeping current ones")
         finally:
-            self._refreshing = False
+            with self._lock:
+                self._refreshing = False
 
-    def _load(self, version: str) -> Points:
-        # one directory per version, named by a hash of it (it may be a URI)
+    def _load(self, version: str) -> Tuple[Points, bool]:
+        """The points of a version, converting them unless another process
+        has, and whether this one did. Called without _lock held."""
+        # one directory per version, named by a hash of it
         name = "v-" + hashlib.sha1(version.encode()).hexdigest()[:16]
         directory = os.path.join(self.cache_dir, name)
         os.makedirs(self.cache_dir, exist_ok=True)
         with open(os.path.join(self.cache_dir, ".lock"), "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
-                if not os.path.isdir(directory):
+                built = not os.path.isdir(directory)
+                if built:
                     self._build(version, directory)
+                else:
+                    logger.debug(
+                        "Using the VIIRS alerts @ %s converted by another process"
+                        % version
+                    )
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
-        return Points(
+        points = Points(
             {
                 name: np.load(os.path.join(directory, f"{name}.npy"), mmap_mode="r")
                 for name in ARRAYS
             }
         )
+        return points, built
 
     def _build(self, version: str, directory: str) -> None:
         """Read and convert the alerts, move the arrays into place, then delete
         older conversions (other processes keep their open maps)."""
+        logger.info("Loading VIIRS alerts of %s @ %s" % (self.source, version))
         start = time.monotonic()
         work = tempfile.mkdtemp(dir=self.cache_dir, prefix=".build-")
         try:
@@ -402,8 +478,11 @@ class PointsStore:
             if alerts.num_rows == 0:
                 raise ValueError(f"No alerts in {self.source} @ {version}")
             rows = alerts.num_rows
+            read_done = time.monotonic()
             convert(alerts, work)
             del alerts
+            # Arrow's allocator otherwise keeps the freed table (~0.5 GB)
+            pa.default_memory_pool().release_unused()
             os.rename(work, directory)
         except BaseException:
             shutil.rmtree(work, ignore_errors=True)
@@ -412,10 +491,17 @@ class PointsStore:
             old = os.path.join(self.cache_dir, entry)
             if old != directory and os.path.isdir(old) and not entry.startswith("."):
                 shutil.rmtree(old, ignore_errors=True)
-        seconds = round(time.monotonic() - start)
+        end = time.monotonic()
         logger.info(
-            "Loaded %s VIIRS alerts of %s @ %s in %ss"
-            % (format(rows, ","), self.source, version, seconds)
+            "Loaded %s VIIRS alerts of %s @ %s in %ss (read %ss, convert %ss)"
+            % (
+                format(rows, ","),
+                self.source,
+                version,
+                round(end - start),
+                round(read_done - start),
+                round(end - read_done),
+            )
         )
 
 
