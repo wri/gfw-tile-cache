@@ -1,5 +1,6 @@
-"""NASA VIIRS fire alerts as raster tiles rendered with datashader from a
-Parquet file of alert points (see app/utils/viirs_points.py).
+"""NASA VIIRS fire alerts as raster tiles rendered with datashader from the
+last year of alerts in the zeno VIIRS Iceberg table, held in memory (see
+app/utils/viirs_points.py).
 
 The tiles are under .../dynamic/ so that CloudFront's "*/dynamic/*" behavior
 sends them to this app with their query strings; its "*.png" behavior would
@@ -10,6 +11,7 @@ These routes are experimental, so they are left out of the API docs.
 """
 
 import threading
+import time
 from datetime import date, timedelta
 from typing import List, Optional, Tuple
 
@@ -21,7 +23,15 @@ from pydantic import BaseModel
 
 from ...models.pydantic.nasa_viirs_fire_alerts import MaxDate, MaxDateResponse
 from ...settings.globals import GLOBALS
-from ...utils.viirs_points import Points, PointsStore, nearby_alerts, render_tile
+from ...utils.viirs_points import (
+    IcebergAlerts,
+    NotReady,
+    Points,
+    PointsStore,
+    nearby_alerts,
+    render_tile,
+    s3_tables_catalog,
+)
 from .. import DATE_REGEX, validate_dates
 
 router = APIRouter(include_in_schema=False)
@@ -39,36 +49,83 @@ def store() -> PointsStore:
     global _store
     with _store_lock:
         if _store is None:
+            if not GLOBALS.viirs_alerts_warehouse:
+                raise ValueError("VIIRS_ALERTS_WAREHOUSE is not set")
             _store = PointsStore(
-                GLOBALS.viirs_points_uri, GLOBALS.viirs_points_cache_dir
+                IcebergAlerts(
+                    s3_tables_catalog(GLOBALS.viirs_alerts_warehouse),
+                    GLOBALS.viirs_alerts_table,
+                    GLOBALS.viirs_alerts_days,
+                ),
+                GLOBALS.viirs_points_cache_dir,
+                GLOBALS.viirs_points_refresh_seconds,
             )
         return _store
 
 
 def warm_up() -> None:
-    """Load the points in the background, so the first tile request doesn't
-    wait for the download."""
+    """Load the points in the background, so datashader tile requests needn't wait for
+    them (they get 503s until then)."""
+    started = time.monotonic()
 
     def load():
-        try:
-            points = store().get()
-            # compile datashader's numba code before the first real request
-            end = date.fromisoformat(points.max_alert_date)
-            for high_confidence_only in (False, True):
-                render_tile(
-                    points, 0, 0, 0, end - timedelta(days=6), end, high_confidence_only
-                )
-        except Exception:
-            logger.exception("Could not load VIIRS points; will retry on request")
+        while True:
+            try:
+                points = store().current(wait=True)
+                break
+            except Exception:
+                # the store logs the failure and retries; wait for that
+                if _store is None:  # it couldn't even be set up
+                    logger.exception("VIIRS datashader tiles are unavailable")
+                    return
+        # compile datashader's numba code before the first real request
+        end = date.fromisoformat(points.max_alert_date)
+        for high_confidence_only in (False, True):
+            render_tile(
+                points, 0, 0, 0, end - timedelta(days=6), end, high_confidence_only
+            )
+        # each machine's converting process speaks for the machine
+        log = logger.info if store().built_here else logger.debug
+        log(
+            "VIIRS datashader tiles ready %ss after startup, alerts up to %s"
+            % (round(time.monotonic() - started), points.max_alert_date)
+        )
 
     threading.Thread(target=load, daemon=True).start()
 
 
+class UnavailableLog:
+    """Logs requests answered with 503 at most once a minute, with a count,
+    rather than once each."""
+
+    def __init__(self, seconds: float = 60, clock=time.monotonic):
+        self.seconds = seconds
+        self.clock = clock
+        self.count = 0
+        self.logged_at: Optional[float] = None
+        self.lock = threading.Lock()
+
+    def note(self, reason: str) -> None:
+        with self.lock:
+            self.count += 1
+            now = self.clock()
+            if self.logged_at is not None and now - self.logged_at < self.seconds:
+                return
+            count, self.count, self.logged_at = self.count, 0, now
+        logger.warning(
+            "Answered %s VIIRS datashader request(s) with 503: %s" % (count, reason)
+        )
+
+
+_unavailable_log = UnavailableLog()
+
+
 def current_points() -> Points:
     try:
-        return store().get()
-    except Exception:
-        logger.exception("VIIRS points unavailable")
+        return store().current()
+    except Exception as error:
+        reason = str(error) if isinstance(error, NotReady) else repr(error)
+        _unavailable_log.note(reason)
         raise HTTPException(status_code=503, detail="VIIRS alerts not available yet")
 
 

@@ -118,3 +118,9 @@ variable "force_delete_ecr_repos" {
   description = "Whether or not to delete non-empty ECR repos"
   default = false
 }
+
+variable "viirs_alerts_table_bucket_arn" {
+  type        = string
+  default     = "arn:aws:s3tables:us-east-1:084375562450:bucket/lcl-tables"
+  description = "S3 Tables bucket in the zeno account holding the VIIRS fire alerts table read by the datashader VIIRS tiles."
+}

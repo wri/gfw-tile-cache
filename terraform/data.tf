@@ -33,6 +33,8 @@ data "template_file" "container_definition" {
     new_relic_license_key_arn = data.aws_secretsmanager_secret.newrelic_license.arn
     data_lake_bucket_name     = local.data_lake_bucket_name
 
+    viirs_alerts_table_bucket_arn = var.viirs_alerts_table_bucket_arn
+
     planet_integrated_alerts_url_arn = data.aws_secretsmanager_secret.planet_integrated_alerts_url.arn
     planet_api_key_arn               = data.aws_secretsmanager_secret.planet_api_key.arn
   }
@@ -70,6 +72,26 @@ data "aws_iam_policy_document" "read_planet_api_key" {
   statement {
     actions   = ["secretsmanager:GetSecretValue"]
     resources = [data.aws_secretsmanager_secret.planet_api_key.arn]
+    effect    = "Allow"
+  }
+}
+
+# Read-only access to the zeno account's VIIRS fire alerts Iceberg table, which
+# the datashader VIIRS tiles load. The table bucket's policy in the zeno account
+# (project-zeno-data-infra terraform) must also allow this task role.
+data "aws_iam_policy_document" "read_viirs_alerts_table" {
+  statement {
+    actions   = ["s3tables:GetTableBucket", "s3tables:GetNamespace"]
+    resources = [var.viirs_alerts_table_bucket_arn]
+    effect    = "Allow"
+  }
+  statement {
+    actions = [
+      "s3tables:GetTable",
+      "s3tables:GetTableMetadataLocation",
+      "s3tables:GetTableData",
+    ]
+    resources = ["${var.viirs_alerts_table_bucket_arn}/table/*"]
     effect    = "Allow"
   }
 }
