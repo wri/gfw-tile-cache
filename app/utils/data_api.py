@@ -11,9 +11,9 @@ from ..settings.globals import GLOBALS
 
 def _env_prefix() -> str:
     """Set GFW DATA API environment."""
-    # We will develop against the staging API in dev,
-    # since we only have feature branch deployments in this environment
-    if GLOBALS.env == "dev" or GLOBALS.env == "staging":
+    # Local development (ENV=dev, scripts/run_local) uses the production
+    # database, so it calls the production Data API too.
+    if GLOBALS.env == "staging":
         prefix = "staging-"
     else:
         prefix = ""

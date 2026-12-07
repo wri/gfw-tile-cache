@@ -1,0 +1,156 @@
+#!/bin/bash
+# Run the tile cache service from a local uv virtualenv (no Docker), against the
+# production Data API database through an AWS SSM tunnel. Settings come from .env
+# (see .env.example) or, failing that, from your shell.
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+
+usage() {
+  cat <<EOF
+Usage: scripts/run_local [options]
+
+  (default)      uvicorn with auto-reload on code changes, one process
+  --gunicorn     gunicorn with uvicorn workers, as in the container (no reload)
+  --tunnel-only  open the database tunnel and wait (e.g. while debugging in VS Code)
+  --port N       port to serve on (default 8088)
+  --no-sync      skip 'uv sync'
+  -h, --help     show this help
+EOF
+}
+
+MODE=uvicorn
+SYNC=true
+PORT=8088
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --gunicorn) MODE=gunicorn ;;
+    --tunnel-only) MODE=tunnel ;;
+    --port) PORT="$2"; shift ;;
+    --no-sync) SYNC=false ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+  esac
+  shift
+done
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+port_open() { (exec 3<>"/dev/tcp/$1/$2") 2>/dev/null; }
+
+# --- Configuration ---
+if [[ -f .env ]]; then
+  echo "Loading .env"
+  set -a
+  # shellcheck disable=SC1091
+  source .env
+  set +a
+else
+  echo "No .env found; using your shell's variables (see .env.example)."
+fi
+
+export DATABASE_RO="${DATABASE_RO:-}"
+export DB_USER_RO="${DB_USER_RO:-}"
+export DB_PASSWORD_RO="${DB_PASSWORD_RO:-}"
+export DB_HOST_RO="${DB_HOST_RO:-localhost}"
+export DB_PORT_RO="${DB_PORT_RO:-5432}"
+export DATA_LAKE_BUCKET="${DATA_LAKE_BUCKET:-gfw-data-lake}"
+export AWS_REQUEST_PAYER="${AWS_REQUEST_PAYER:-requester}"
+export ENV="${ENV:-dev}"
+export LOG_LEVEL="${LOG_LEVEL:-debug}"
+export RASTER_TILER_LAMBDA_NAME="${RASTER_TILER_LAMBDA_NAME:-test}"
+export GDAL_HTTP_TIMEOUT="${GDAL_HTTP_TIMEOUT:-15}"
+export GDAL_HTTP_CONNECTTIMEOUT="${GDAL_HTTP_CONNECTTIMEOUT:-5}"
+export GDAL_HTTP_MAX_RETRY="${GDAL_HTTP_MAX_RETRY:-2}"
+export GDAL_HTTP_RETRY_DELAY="${GDAL_HTTP_RETRY_DELAY:-1}"
+# An empty AWS_PROFILE confuses boto3; drop it rather than pass it on.
+if [[ -z "${AWS_PROFILE:-}" ]]; then unset AWS_PROFILE; fi
+
+missing=()
+for var in DATABASE_RO DB_USER_RO DB_PASSWORD_RO; do
+  if [[ -z "${!var}" ]]; then missing+=("$var"); fi
+done
+if (( ${#missing[@]} )); then
+  die "missing settings: ${missing[*]} (set them in .env)"
+fi
+if [[ -z "${AWS_PROFILE:-}" && -z "${AWS_ACCESS_KEY_ID:-}" ]]; then
+  echo "WARNING: neither AWS_PROFILE nor AWS_ACCESS_KEY_ID is set; boto3 will use its default credentials."
+fi
+
+if [[ "$MODE" != tunnel ]] && port_open 127.0.0.1 "$PORT"; then
+  die "port $PORT is already in use (another run_local?); stop it or pass --port"
+fi
+
+# --- Database tunnel (AWS SSM port forwarding) ---
+TUNNEL_PID=""
+cleanup() {
+  if [[ -n "$TUNNEL_PID" ]]; then
+    echo "Closing database tunnel"
+    # The tunnel runs in its own process group (setsid), so this also stops the
+    # session-manager-plugin process that 'aws ssm start-session' launches.
+    kill -- "-$TUNNEL_PID" 2>/dev/null || kill "$TUNNEL_PID" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+
+if port_open "$DB_HOST_RO" "$DB_PORT_RO"; then
+  echo "Database port $DB_HOST_RO:$DB_PORT_RO is open; using the existing tunnel."
+elif [[ -n "${SSM_TARGET:-}" ]]; then
+  case "$DB_HOST_RO" in
+    localhost|127.0.0.1) ;;
+    *) die "SSM_TARGET is set but DB_HOST_RO is $DB_HOST_RO; the tunnel only serves localhost" ;;
+  esac
+  [[ -n "${DB_REMOTE_HOST:-}" ]] || die "SSM_TARGET is set but DB_REMOTE_HOST is not"
+  command -v aws >/dev/null || die "the AWS CLI is needed to open the tunnel"
+  command -v session-manager-plugin >/dev/null || die "session-manager-plugin is needed to open the tunnel"
+  ssm_profile="${SSM_PROFILE:-${AWS_PROFILE:-}}"
+  [[ -n "$ssm_profile" ]] || die "set SSM_PROFILE or AWS_PROFILE for the tunnel"
+  echo "Opening SSM tunnel localhost:$DB_PORT_RO -> $DB_REMOTE_HOST:5432 via $SSM_TARGET (profile $ssm_profile)"
+  setsid aws ssm start-session \
+    --profile "$ssm_profile" --region "${SSM_REGION:-us-east-1}" \
+    --target "$SSM_TARGET" \
+    --document-name AWS-StartPortForwardingSessionToRemoteHost \
+    --parameters "{\"host\":[\"$DB_REMOTE_HOST\"],\"portNumber\":[\"5432\"],\"localPortNumber\":[\"$DB_PORT_RO\"]}" &
+  TUNNEL_PID=$!
+  for _ in $(seq 30); do
+    if port_open 127.0.0.1 "$DB_PORT_RO"; then break; fi
+    if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+      TUNNEL_PID=""
+      die "SSM tunnel failed to start (expired credentials? try 'aws sts get-caller-identity --profile $ssm_profile')"
+    fi
+    sleep 1
+  done
+  port_open 127.0.0.1 "$DB_PORT_RO" || die "SSM tunnel did not come up within 30s"
+else
+  die "nothing is listening on $DB_HOST_RO:$DB_PORT_RO. Set SSM_TARGET in .env, or open the tunnel yourself (see README)"
+fi
+
+if [[ "$MODE" == tunnel ]]; then
+  if [[ -n "$TUNNEL_PID" ]]; then
+    echo "Tunnel is up. Press Ctrl-C to close it."
+    wait "$TUNNEL_PID"
+  fi
+  exit 0
+fi
+
+# Same check as wait_for_postgres.sh, but fails fast with the reason.
+if command -v psql >/dev/null; then
+  echo "Checking database login"
+  PGPASSWORD="$DB_PASSWORD_RO" PGCONNECT_TIMEOUT=15 \
+    psql -h "$DB_HOST_RO" -p "$DB_PORT_RO" -U "$DB_USER_RO" -d "$DATABASE_RO" -qtAc 'select 1' >/dev/null \
+    || die "could not log in to $DATABASE_RO on $DB_HOST_RO:$DB_PORT_RO as $DB_USER_RO"
+fi
+
+# --- Virtualenv and server ---
+if [[ "$SYNC" == true ]]; then
+  uv sync --locked --all-groups
+fi
+
+echo "Serving on http://127.0.0.1:$PORT (docs at /docs)"
+if [[ "$MODE" == gunicorn ]]; then
+  BIND="127.0.0.1:$PORT" uv run --no-sync gunicorn \
+    -k uvicorn.workers.UvicornWorker -c app/settings/gunicorn_conf.py app.main:app
+else
+  uv run --no-sync uvicorn app.main:app \
+    --host 127.0.0.1 --port "$PORT" --reload --reload-dir app --log-level "$LOG_LEVEL"
+fi

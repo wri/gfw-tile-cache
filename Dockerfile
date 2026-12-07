@@ -41,7 +41,7 @@ RUN curl -LsSf https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/u
 # dependencies into the venv
 COPY pyproject.toml /_lock/
 COPY uv.lock /_lock/
-RUN if [ "$ENV" = "dev" ] || [ "$ENV" = "test" ]; then \
+RUN if [ "$ENV" = "test" ]; then \
         echo "Install all dependencies" && \
         cd /_lock && \
         uv sync --locked --no-install-project --all-groups; \
@@ -62,8 +62,8 @@ SHELL ["sh", "-exc"]
 
 ENV DEV_PKGS="curl git postgresql-client lsb-release apt-transport-https ca-certificates gnupg"
 
-RUN if [ "$ENV" = "dev" ] || [ "$ENV" = "test" ]; then \
-        echo "Install terraform and dev dependencies" && \
+RUN if [ "$ENV" = "test" ]; then \
+        echo "Install terraform and test dependencies" && \
         apt-get -qy update && \
         apt-get install -qy --no-install-recommends ${DEV_PKGS} && \
         curl -fsSL https://apt.releases.hashicorp.com/gpg | gpg --dearmor > /usr/share/keyrings/hashicorp-archive-keyring.gpg && \
@@ -74,7 +74,7 @@ RUN if [ "$ENV" = "dev" ] || [ "$ENV" = "test" ]; then \
         rm -rf /var/lib/apt/lists && \
         rm -rf /var/cache/apt; \
     else \
-        echo "Skipping terraform and dev dependencies"; \
+        echo "Skipping terraform and test dependencies"; \
         apt-get clean && \
         rm -rf /var/lib/apt/lists && \
         rm -rf /var/cache/apt; \

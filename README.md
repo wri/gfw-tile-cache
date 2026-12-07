@@ -2,53 +2,52 @@
 Raster and vector tile API for datasets in the [GFW Data API](https://github.com/wri/gfw-data-api) and Titiler dynamic tiling for raster assets in publicly accessible cloud storage.
 
 ## Developing
-### Option 1: Developing against the Data API postgres database in one of the cloud environments (dev, staging or production):
-* Make sure you have ssh access to the bastion host of the aws account (contact a
-  Data API Engineering team member to get help with this).  Also, your host IP address
-  (obtained by visiting `whatsmyip.com`) should be whitelisted for port 22 access in
-  the gfw-production core-default security group (at
-  `https://us-east-1.console.aws.amazon.com/ec2/home?region=us-east-1#SecurityGroups:`)
+Run the service from a local [uv](https://docs.astral.sh/uv/) virtualenv, with your local
+code, against the production Data API database and the `gfw-data-lake` bucket. There is no
+Docker image to build, code changes reload right away, and you can use a debugger.
 
-* Open an ssh tunnel connection to the database you'd like to connect to. For example, for the `staging` environment:
+Prerequisites: `uv`, plus `gcc`, `libpq-dev` and `psql` (`psycopg2` is built from source).
+Python 3.11 is fetched by uv if needed.
 
-    ```ssh -i ~/.ssh/id_rsa -N -L 5432:application-autoscaling-698c9c01-db99-4430-a97a-6baaae853dc6.cljrqsduwhdo.us-east-1.rds.amazonaws.com:5432 ec2-user@{bastion_host}```
+* Make sure your AWS profile (e.g. `gfw`) works in the production account
+  (`aws sts get-caller-identity --profile gfw`), and install the AWS CLI's
+  [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html).
+  The database is reached through an SSM port-forwarding session.
 
-{bastion_host} might be something like: `ec2-18-215-196-0.compute-1.amazonaws.com`
+* Copy `.env.example` to `.env` (git-ignored) and fill it in: the **read only** database
+  credentials (`DATABASE_RO`, `DB_USER_RO`, `DB_PASSWORD_RO`) from the production secrets
+  manager, and `AWS_PROFILE`, a profile in `~/.aws` with access to the data lake bucket.
+  With `SSM_TARGET` set (as in the example), the script opens the database tunnel and
+  closes it on exit. Otherwise, open it yourself first:
 
-* Set the environment variables for the **read only** credentials of the above database. The environment variables are `GFW_DB_NAME`,  `GFW_DB_USER_RO`, and `GFW_DB_PASSWORD_RO`. These are also listed in the `docker-compose.dev.yml` file. You get the values of secrets from the secrets manager of the appropriate AWS environment (production, staging, etc.)
+    ```AWS_PROFILE=gfw AWS_DEFAULT_REGION=us-east-1 aws ssm start-session --target i-0a5e9e6931ed704c0 --document-name AWS-StartPortForwardingSessionToRemoteHost --parameters '{"host":["new-larger-instance.ch3jv7fz9pj1.us-east-1.rds.amazonaws.com"],"portNumber":["5432"],"localPortNumber":["5432"]}'```
 
-* In `docker-compose.dev.yml`, set `DATA_LAKE_BUCKET`  to the desired environment's bucket name. By default, the `staging` environment bucket (`gfw-data-lake-staging`)  will be used.
+* Run from the root directory:
+```./scripts/run_local```
 
-* In `docker-compose.dev.yml`, set `AWS_DEFAULT_PROFILE` to your aws profile in `~/.aws` that will grant your dev instance access to the aws resources including the data lake bucket above in the aws account of the interest (contact a Data API Engineering team member to get an account).
+  This runs `uv sync` (creating `.venv` the first time), checks the database login, and
+  starts uvicorn on `localhost:8088` with auto-reload. Options: `--gunicorn` runs gunicorn
+  as the container does, `--port N` changes the port, `--no-sync` skips `uv sync`, and
+  `--tunnel-only` just opens the tunnel.
 
-* Run the start up script from the root directory:
-```./scripts/develop```
+* Use explicit versions in tile URLs (e.g. `/gfw_integrated_alerts/v20261205/...`).
+  In production, the CloudFront CDN redirects `latest` to the current version before the
+  request reaches the service; locally there is no CDN, so `latest` fails.
 
-You access the tile cache server at `localhost:8088` on your host.
+* With `ENV=dev` (as in the example `.env`), the service's own calls to the Data API and
+  RW API go to production, matching the production database, and error responses include
+  the full traceback.
 
+* To debug in VS Code: run `./scripts/run_local --tunnel-only` (or open the tunnel
+  yourself), then start the "Tile cache: local (debug)" configuration in
+  `.vscode/launch.json`. It reads `.env` directly.
 
-NOTE: if you are developing on Linux (as opposed to MacOS), there can be a problem
-accessing the host network, so `scripts/develop` will likely hang without being able
-to access the database. If so, you can interrupt `scripts/develop` after it has built
-the docker and gotten hung accessing the database. You can then start the docker by
-hand via:
+* To scan each commit for secrets (detect-secrets against `.secrets.baseline`, plus AWS
+  credential and private key checks): `uv run pre-commit install`.
 
-```docker run -it -p 127.0.0.1:8088:80 --entrypoint /bin/bash gfw-tile-cache-app:latest```
+## Running tests
+Tests run in Docker, with a test Postgres database and LocalStack, as they do in CI:
+```./scripts/test```
 
-In that case, you will need to copy your `.ssh/id_rsa` and `.aws/credentials` files
-into the docker and set all the needed environmental variables in the shell. You then
-run the ssh tunnel from inside the docker via:
-
-```ssh -i ~/.ssh/id_rsa -N -L 127.0.0.1:5432:gfw-aurora.cluster-ro-ch3jv7fz9pj1.us-east-1.rds.amazonaws.com:5432 "ec2-user@ec2-18-215-196-0.compute-1.amazonaws.com" &```
-
-You can then start up the tile cache server in the docker via:
-
-```/start-reload.sh &```
-
-
-### Option 2: Developing against a local instance of Data API database
-
-* Start dev instance of Data API locally using the instructions [here](https://github.com/wri/gfw-data-api?tab=readme-ov-file#run-locally-with-docker)
-
-* Run the start up script from the root directory with the option to point to the local Data API:
-```./scripts/develop --local_data_api```
+Pass a path under `tests/` to run part of the suite, e.g. `./scripts/test unit`, and
+`--no_build` to reuse the last test image.
