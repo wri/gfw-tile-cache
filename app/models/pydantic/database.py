@@ -16,6 +16,12 @@ class DatabaseURL(BaseSettings):
     url: Optional[URL] = None
     model_config = ConfigDict(arbitrary_types_allowed=True, populate_by_name=True)
 
+    @classmethod
+    def settings_customise_sources(cls, settings_cls, init_settings, *args, **kwargs):
+        # Built only from explicit arguments (see Globals). Without this, generic
+        # environment variables such as USER, HOST or PORT would fill its fields.
+        return (init_settings,)
+
     @field_validator("url")
     def build_url(cls, v: Any, values):
         if isinstance(v, URL):

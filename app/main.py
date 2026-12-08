@@ -1,6 +1,7 @@
 """isort:skip_file."""
 
 import logging
+import os
 
 from fastapi.exceptions import HTTPException, RequestValidationError
 from fastapi.logger import logger
@@ -199,7 +200,8 @@ async def catch_all_handler(request: Request, exc: Exception) -> ORJSONResponse:
 # STATIC FILES
 #################
 
-app.mount("/static", StaticFiles(directory="/app/app/static"), name="static")
+STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 #####################
 ## OpenAPI

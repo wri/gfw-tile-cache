@@ -34,8 +34,10 @@ async def get_geostore_geometry(geostore_id: UUID) -> Geometry:
 
 def _env_prefix() -> str:
     """Set RW environment."""
+    # Local development (ENV=dev, scripts/run_local) uses the production
+    # database, so it calls the production RW API too.
     if GLOBALS.env == "dev":
-        prefix = "staging"
+        prefix = "production"
     else:
         prefix = GLOBALS.env
 
