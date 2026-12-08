@@ -86,7 +86,7 @@ TUNNEL_PID=""
 cleanup() {
   if [[ -n "$TUNNEL_PID" ]]; then
     echo "Closing database tunnel"
-    # The tunnel runs in its own process group (setsid), so this also stops the
+    # The tunnel runs in its own process group, so this also stops the
     # session-manager-plugin process that 'aws ssm start-session' launches.
     kill -- "-$TUNNEL_PID" 2>/dev/null || kill "$TUNNEL_PID" 2>/dev/null || true
   fi
@@ -106,7 +106,9 @@ elif [[ -n "${SSM_TARGET:-}" ]]; then
   ssm_profile="${SSM_PROFILE:-${AWS_PROFILE:-}}"
   [[ -n "$ssm_profile" ]] || die "set SSM_PROFILE or AWS_PROFILE for the tunnel"
   echo "Opening SSM tunnel localhost:$DB_PORT_RO -> $DB_REMOTE_HOST:5432 via $SSM_TARGET (profile $ssm_profile)"
-  setsid aws ssm start-session \
+  # A new process group lets cleanup stop the session-manager-plugin child too;
+  # perl stands in for setsid, which macOS lacks.
+  perl -e 'setpgrp(0, 0); exec @ARGV' aws ssm start-session \
     --profile "$ssm_profile" --region "${SSM_REGION:-us-east-1}" \
     --target "$SSM_TARGET" \
     --document-name AWS-StartPortForwardingSessionToRemoteHost \

@@ -52,3 +52,9 @@ dev = [
     "pytest-cov",
     "pytest-dotenv",
 ]
+
+[tool.uv]
+# numba 0.63+ and llvmlite 0.46+ publish no Intel macOS wheels; other platforms are unaffected.
+constraint-dependencies = [
+    "numba<0.63; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+]
