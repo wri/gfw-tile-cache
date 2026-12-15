@@ -21,7 +21,6 @@ from fastapi.logger import logger
 from fastapi.responses import ORJSONResponse
 from pydantic import BaseModel
 
-from ...models.pydantic.nasa_viirs_fire_alerts import MaxDate, MaxDateResponse
 from ...settings.globals import GLOBALS
 from ...utils.viirs_points import (
     IcebergAlerts,
@@ -38,7 +37,7 @@ router = APIRouter(include_in_schema=False)
 
 PREFIX = "/nasa_viirs_fire_alerts/datashader"
 CACHE_CONTROL = "max-age=3600"
-DEFAULT_DAYS = 7
+DEFAULT_DAYS = 30
 TILE_Y_REGEX = r"^\d+(@2x)?$"
 
 _store: Optional[PointsStore] = None
@@ -135,9 +134,12 @@ def date_range(
     end_date: Optional[str],
     force_date_range: bool,
 ) -> Tuple[date, date]:
-    """The requested dates, defaulting to the last week of alerts, checked
-    like the dynamic VIIRS vector tiles' dates."""
-    end = end_date or points.max_alert_date
+    """The requested dates, defaulting to the 30 days ending on the last
+    complete day, checked like the dynamic VIIRS vector tiles' dates."""
+    # The pipeline appends once a day just after midnight UTC, so the newest
+    # date holds only its first minutes until the next append completes it.
+    last_complete_day = date.fromisoformat(points.max_alert_date) - timedelta(days=1)
+    end = end_date or last_complete_day.isoformat()
     start = (
         start_date
         or (date.fromisoformat(end) - timedelta(days=DEFAULT_DAYS - 1)).isoformat()
@@ -152,13 +154,14 @@ def date_range(
 START_DATE = Query(
     None,
     pattern=DATE_REGEX,
-    description="Only show alerts for given date and after. Defaults to 6 days "
+    description="Only show alerts for given date and after. Defaults to 29 days "
     "before the end date.",
 )
 END_DATE = Query(
     None,
     pattern=DATE_REGEX,
-    description="Only show alerts until given date. Defaults to the newest alert date.",
+    description="Only show alerts until given date. Defaults to the day before the "
+    "newest alert date, the last complete day.",
 )
 FORCE_DATE_RANGE = Query(
     False,
@@ -168,18 +171,29 @@ FORCE_DATE_RANGE = Query(
 HIGH_CONFIDENCE_ONLY = Query(False, title="Only show high confidence alerts")
 
 
+class DateRange(BaseModel):
+    start_date: date
+    end_date: date
+
+
+class DateRangeResponse(BaseModel):
+    data: DateRange
+    status: str = "success"
+
+
 @router.get(
-    f"{PREFIX}/max_alert__date",
+    f"{PREFIX}/default_date_range",
     response_class=ORJSONResponse,
-    response_model=MaxDateResponse,
-    response_description="Newest alert date in the datashader VIIRS tiles",
+    response_model=DateRangeResponse,
+    response_description="Dates the datashader VIIRS tiles show when given none",
     tags=["Raster Tiles"],
 )
-def viirs_datashader_max_date(response: Response) -> MaxDateResponse:
-    """Newest alert date served by the datashader VIIRS fire alert tiles."""
-    points = current_points()
+def viirs_datashader_default_date_range(response: Response) -> DateRangeResponse:
+    """Dates the datashader VIIRS fire alert tiles show when given none, for
+    labelling a map of them."""
+    start, end = date_range(current_points(), None, None, False)
     response.headers["Cache-Control"] = CACHE_CONTROL
-    return MaxDateResponse(data=MaxDate(max_date=points.max_alert_date))
+    return DateRangeResponse(data=DateRange(start_date=start, end_date=end))
 
 
 class Alert(BaseModel):
@@ -255,7 +269,7 @@ def viirs_datashader_tile(
     (512 with @2x), styled like the dynamic VIIRS vector tiles: nearby alerts
     are counted together, and dots range from orange (few alerts) to black
     (16 or more). Any period of up to 90 days in the data can be shown;
-    by default, the last 7 days of alerts are shown."""
+    by default, the 30 days ending on the last complete day are shown."""
     row, _, scale = y.partition("@")
     tile_y = int(row)
     if x >= 2**z or tile_y >= 2**z:
