@@ -136,8 +136,8 @@ def date_range(
 ) -> Tuple[date, date]:
     """The requested dates, defaulting to the 30 days ending on the last
     complete day, checked like the dynamic VIIRS vector tiles' dates."""
-    # The pipeline appends once a day just after midnight UTC, so the newest
-    # date holds only its first minutes until the next append completes it.
+    # The pipeline appends once a day, a few hours into the UTC day, and the
+    # Iceberg table keeps that partial day until the next append completes it.
     last_complete_day = date.fromisoformat(points.max_alert_date) - timedelta(days=1)
     end = end_date or last_complete_day.isoformat()
     start = (
@@ -185,12 +185,13 @@ class DateRangeResponse(BaseModel):
     f"{PREFIX}/default_date_range",
     response_class=ORJSONResponse,
     response_model=DateRangeResponse,
-    response_description="Dates the datashader VIIRS tiles show when given none",
+    response_description="Date range the datashader VIIRS tiles show when no "
+    "start or end date is specified",
     tags=["Raster Tiles"],
 )
 def viirs_datashader_default_date_range(response: Response) -> DateRangeResponse:
-    """Dates the datashader VIIRS fire alert tiles show when given none, for
-    labelling a map of them."""
+    """Date range the datashader VIIRS fire alert tiles show when no start or
+    end date is specified, for labelling a map of them."""
     start, end = date_range(current_points(), None, None, False)
     response.headers["Cache-Control"] = CACHE_CONTROL
     return DateRangeResponse(data=DateRange(start_date=start, end_date=end))
