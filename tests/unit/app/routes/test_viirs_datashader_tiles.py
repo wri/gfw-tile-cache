@@ -22,6 +22,7 @@ ALERTS = [
     (-12.30001, 22.30001, "2026-11-10", "1210", "n"),
     (-12.30001, 22.30001, "2026-11-16", "0130", "h"),
     (-12.30002, 22.30002, "2026-08-01", "0005", "n"),
+    (-12.35, 22.4, "2026-10-20", "0900", "n"),
 ]
 
 
@@ -86,16 +87,35 @@ def test_retina_tile_is_512_pixels(client):
     assert image(response).size == (512, 512)
 
 
-def test_default_dates_are_the_last_week_of_alerts(client):
-    default = client.get(f"{TILES}/{TILE}.png")
+def test_tiles_draw_only_the_requested_dates(client):
     august = client.get(f"{TILES}/{TILE}.png?start_date=2026-08-01&end_date=2026-08-01")
     september = client.get(
         f"{TILES}/{TILE}.png?start_date=2026-09-01&end_date=2026-09-30"
     )
 
-    assert drawn_pixels(default) > 0
     assert drawn_pixels(august) > 0
     assert drawn_pixels(september) == 0
+
+
+def test_tiles_without_dates_draw_the_default_date_range(client):
+    default = client.get(f"{TILES}/{TILE}.png")
+    default_range = client.get(
+        f"{TILES}/{TILE}.png?start_date=2026-10-17&end_date=2026-11-15"
+    )
+    last_week = client.get(
+        f"{TILES}/{TILE}.png?start_date=2026-11-09&end_date=2026-11-15"
+    )
+
+    assert default.content == default_range.content
+    assert drawn_pixels(default) > drawn_pixels(last_week)
+
+
+def test_tiles_without_dates_leave_out_the_newest_date(client):
+    # the only high-confidence alert is on the newest date
+    high = f"{TILES}/{TILE}.png?high_confidence_only=true"
+
+    assert drawn_pixels(client.get(high)) == 0
+    assert drawn_pixels(client.get(f"{high}&end_date=2026-11-16")) > 0
 
 
 def test_more_than_90_days_needs_force_date_range(client):
@@ -109,10 +129,14 @@ def test_tile_outside_the_grid_is_rejected(client):
     assert client.get(f"{TILES}/2/4/0.png").status_code == 400
 
 
-def test_max_alert_date_is_the_newest_alert(client):
-    response = client.get(f"{PREFIX}/max_alert__date")
+def test_default_date_range_is_the_30_days_before_the_newest_alert_date(client):
+    response = client.get(f"{PREFIX}/default_date_range")
 
-    assert response.json() == {"data": {"max_date": "2026-11-16"}, "status": "success"}
+    assert response.json() == {
+        "data": {"start_date": "2026-10-17", "end_date": "2026-11-15"},
+        "status": "success",
+    }
+    assert response.headers["cache-control"] == "max-age=3600"
 
 
 def test_alerts_near_a_click_use_the_tile_filters(client):
@@ -177,13 +201,13 @@ def test_requests_during_the_first_load_get_503_at_once(tmp_path, monkeypatch):
     client = TestClient(app)
 
     start = time.monotonic()
-    loading = client.get(f"{PREFIX}/max_alert__date")
+    loading = client.get(f"{PREFIX}/default_date_range")
     waited = time.monotonic() - start
     source.gate.set()
     store.current(wait=True)
 
     assert loading.status_code == 503 and waited < 5
-    assert client.get(f"{PREFIX}/max_alert__date").status_code == 200
+    assert client.get(f"{PREFIX}/default_date_range").status_code == 200
 
 
 def test_503s_are_logged_once_a_minute_with_a_count(caplog):
@@ -209,4 +233,4 @@ def test_routes_are_left_out_of_the_api_docs(client):
     paths = client.get("/openapi.json").json()["paths"]
 
     assert not [path for path in paths if "datashader" in path]
-    assert client.get(f"{PREFIX}/max_alert__date").status_code == 200
+    assert client.get(f"{PREFIX}/default_date_range").status_code == 200
